@@ -131,7 +131,7 @@ lists every subcommand; `-h` on any of them prints its options.
 | `configs/server/compose-shaper.example.yml` | The server + shaper topology |
 | `configs/server/compose-nfs.example.yml` | The throttled NFS export used by the `nfs-*` storage profiles |
 | `configs/server/compose-seeded.example.yml` | Overlay that starts the NNTP server from a pre-seeded corpus image |
-| `configs/chains/*.example.json` | Whole-session descriptions: `latency-series` on the Docker stack, `raw-native` on the raw one |
+| `configs/chains/*.example.json` | Whole-session descriptions: `latency-series` on the Docker stack, `raw-native` on the raw one; `breadth` and `breadth-native` hold the on-request `B3-breadth-rtt10` phase for each stack |
 | `docker/` | Dockerfiles for the pinned RARLAB writers, the official 7-Zip build, the GNU / Info-ZIP distribution writers, the UUDeview encoder and decoder, `par2cmdline-turbo`, the pinned rarpar release that writes PAR3, the official PAR3 reference `par3cmdline` for the embedded lane, Nyuu, the shaper and the throttled NFS server |
 | `fixtures/matrix.json`, `fixtures/corpus.json` | The declared fixture matrix and corpus description |
 | `internal/` | The Go packages behind the commands |
@@ -727,8 +727,8 @@ round trip:
 | `750k` (default) | 768000 | 50 of the 476 |
 | `384k` | 393216 | what a poster configured for 3000 yEnc lines emits; no post in the census is at it, so it stands for old backfill only and no shipped series uses it |
 
-The shipped series measures at `700k`, repeats a phase at `625k`, and runs the
-one PAR2 shape that was posted at `750k` at `750k`. Sizes are named rather
+The shipped series measures at `700k` and runs the one PAR2 shape that was
+posted at `750k` at `750k`; no shipped phase measures at `625k`. Sizes are named rather
 than free-form: an arbitrary byte count would multiply the strata without
 adding a shape any real post has, and each one needs its own seeded corpus.
 `750k` stays the default only because every plan written before article size
@@ -1666,10 +1666,15 @@ nntpbench chain --config runs/latency-series.json --only C3-rtt100
 `configs/chains/latency-series.example.json` is a complete session. Every
 relative path in a chain description resolves against the description's own
 directory, so a chain, its plans and its corpus move between machines as one
-unit. It carries two phases for the additions above: `B3-breadth-rtt10`
-measures the container and compression lanes over the `breadth-formats`
-corpus, and `B3-625k-rtt10` and `B3-750k-rtt10` measure at the two other article
-sizes real posts use, each against a corpus seeded for it.
+unit. `B3-750k-rtt10` measures the PAR2 shape that was posted at the `750k`
+article size, against a corpus seeded for it. The plaintext and stock-settings
+phases (`P3-rtt10`, `A3-rtt10`) run the five-fixture `core-handful` set, and
+`B3-rtt100` runs only the stored fixtures the 10 ms corpus does not hold.
+
+`B3-breadth-rtt10`, which measures the container and compression lanes over
+the `breadth-formats` corpus, is not part of the series. It is run on request
+from `configs/chains/breadth.example.json` (Docker stack) or
+`configs/chains/breadth-native.example.json` (raw stack).
 
 A chain drives one of two server-side arrangements, named by `stack`. The
 default, `docker`, is the Compose topology above. `raw` runs the same server
