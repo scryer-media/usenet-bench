@@ -84,15 +84,17 @@ func corruptArticlesOnServer(server articleServer, document NZBDocument, plan po
 		if position < 0 {
 			return NZBDocument{}, 0, fmt.Errorf("NZB has no article %d for %s", part, fault.Path)
 		}
+		// The fixture id may itself contain "corrupt" or "missing", so an
+		// earlier fault is recognised by the exact identifier it assigned.
 		original := segments[position].MessageID
-		if strings.Contains(original, "-missing") || strings.Contains(original, "-corrupt") {
+		copyID := corruptArticleMessageID(runID, fixtureID, index+1, part)
+		if original == withheldArticleMessageID(runID, fixtureID, index+1, part) || original == copyID {
 			return NZBDocument{}, 0, fmt.Errorf("article %d of %s is faulted twice", part, fault.Path)
 		}
 		expected, err := readFileRange(filepath.Join(fixtureDir, filepath.FromSlash(fault.Path)), fault.Offset, fault.Length)
 		if err != nil {
 			return NZBDocument{}, 0, err
 		}
-		copyID := corruptArticleMessageID(runID, fixtureID, index+1, part)
 		delta, err := postCorruptCopy(server, original, copyID, fault, expected)
 		if err != nil {
 			return NZBDocument{}, 0, fmt.Errorf("article %d of %s: %w", part, fault.Path, err)
@@ -187,11 +189,11 @@ func corruptCopyHeaders(headers []string, copyID string) ([]string, error) {
 // it: its control lines verbatim, its data lines, and what they decode to.
 type yencArticle struct {
 	beginLine, partLine, endLine string
-	lineLength                      int
-	begin, end                      int64
-	partCRC                         uint32
-	lines                           []string
-	data                            []byte
+	lineLength                   int
+	begin, end                   int64
+	partCRC                      uint32
+	lines                        []string
+	data                         []byte
 }
 
 func parseYEncArticle(body []byte) (yencArticle, error) {
