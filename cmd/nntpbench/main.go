@@ -84,6 +84,10 @@ func main() {
 		err = verifyOutput(os.Args[2:])
 	case "delete-output":
 		err = deleteOutput(os.Args[2:])
+	case "downloadoff":
+		err = downloadOff(os.Args[2:])
+	case "downloadoff-report":
+		err = downloadOffReport(os.Args[2:])
 	case "help", "-h", "--help":
 		usage()
 		return
@@ -1179,6 +1183,8 @@ Commands:
   attest         Write article-size provenance for a corpus seeded without it
   verify-output  Verify a client completion directory against fixture hashes
   delete-output  Empty a verified client completion directory
+  downloadoff    Run a corpus of real NZBs through Weaver and SABnzbd, one at a time, and compare what each delivered
+  downloadoff-report Print the completion matrix, speed and disagreements of a download-off
 
 Run "nntpbench <command> -h" for command-specific options.
 `)

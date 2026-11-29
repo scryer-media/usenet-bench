@@ -68,6 +68,12 @@ type Config struct {
 	// terminal state. A client that never finishes is a did-not-finish result,
 	// not a reason for the whole pass to wait forever.
 	JobTimeout time.Duration
+	// CaptureJobDetail saves the client's own report on each finished job
+	// (see CaptureJobDetailEnv).
+	CaptureJobDetail bool
+	// HoldPath, when set, holds the client for the caller instead of running
+	// the queue (see benchmark.HoldPathEnv).
+	HoldPath string
 }
 
 // ProductSpec is the rendered, client-specific portion of an otherwise
@@ -196,6 +202,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		PollInterval:    pollInterval,
 		JobTimeout:      jobTimeout,
 	}
+	cfg.CaptureJobDetail = CaptureJobDetailRequested(getenv)
+	cfg.HoldPath = strings.TrimSpace(getenv(benchmark.HoldPathEnv))
 	for field, value := range map[string]*string{
 		"BENCH_FIXTURE_DIR":    &cfg.FixtureDir,
 		"BENCH_NZB_PATH":       &cfg.NZBPath,
@@ -204,6 +212,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		"BENCH_RESULT_PATH":    &cfg.ResultPath,
 		"BENCH_NNTP_CA_FILE":   &cfg.NNTPCAFile,
 		"CLIENT_RARPAR_BINARY": &cfg.RarparBinary,
+		benchmark.HoldPathEnv:  &cfg.HoldPath,
 	} {
 		if strings.TrimSpace(*value) == "" {
 			continue
@@ -231,6 +240,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			input.Jobs[index].NZBPath = jobPath
 		}
 		cfg.QueueInput = &input
+	}
+	if cfg.HoldPath != "" && (cfg.QueueInput == nil || cfg.QueueInput.SubmissionMode != benchmark.SubmissionModeQueueDrain) {
+		return Config{}, fmt.Errorf("%s needs a queue-drain BENCH_QUEUE_PATH", benchmark.HoldPathEnv)
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -306,7 +318,7 @@ func (c Config) Validate() error {
 		return err
 	}
 	if !digestPinnedImage(c.Image) {
-		return fmt.Errorf("CLIENT_IMAGE must be digest-pinned (image@sha256:<64 hex characters>)")
+		return fmt.Errorf("CLIENT_IMAGE must be digest-pinned (image@sha256:<64 hex characters>) or a local image id (sha256:<64 hex characters>)")
 	}
 	if c.ArchiveToolchain == benchmark.RarparArchiveToolchain {
 		if err := validateRarparInput(c.RarparBinary, c.RarparVersion, c.RarparSHA256); err != nil {
@@ -524,7 +536,7 @@ func renderSABnzbd(c Config, directUnpack bool) ProductSpec {
 	if directUnpack {
 		direct = "1"
 	}
-	content := strings.Join([]string{
+	content := strings.Join(append([]string{
 		"[misc]",
 		"host = 0.0.0.0",
 		"port = 8080",
@@ -535,6 +547,10 @@ func renderSABnzbd(c Config, directUnpack bool) ProductSpec {
 		"direct_unpack = " + direct,
 		"pre_check = 0",
 		"pause_on_post_processing = 0",
+		// SABnzbd's default pauses a job whose RAR it judges encrypted and
+		// waits for a person. No one answers in a bench run, so the job would
+		// sit until the harness timeout. 2 aborts it with SABnzbd's own reason.
+		"pause_on_pwrar = 2",
 		// SABnzbd 5 pipelines two BODY requests per connection for a server
 		// added through its UI but downgrades every server it finds in an
 		// ini older than config conversion 5 to one request per connection.
@@ -554,7 +570,7 @@ func renderSABnzbd(c Config, directUnpack bool) ProductSpec {
 		"ssl = " + ssl,
 		"ssl_verify = " + sabnzbdSSLVerify(c.TLSValidation),
 		"",
-	}, "\n")
+	}, SABLoggingSection(os.Getenv)...), "\n")
 	environment := linuxServerEnvironment()
 	if c.ArchiveToolchain == benchmark.RarparArchiveToolchain {
 		// Keep LinuxServer's /lsiopy Python environment ahead of the system
@@ -857,12 +873,26 @@ func parseDurationDefault(value string, fallback time.Duration, name string) (ti
 	return parsed, nil
 }
 
+// digestPinnedImage is true for a published image pinned by digest
+// (name@sha256:<64 hex>) and for a local image id (sha256:<64 hex>), which is
+// what a Weaver built from source runs as: it has no registry digest, and its
+// id names its exact contents just as a digest does.
 func digestPinnedImage(image string) bool {
+	if id, ok := strings.CutPrefix(image, "sha256:"); ok {
+		return sha256Hex(id)
+	}
 	parts := strings.Split(image, "@sha256:")
-	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || len(parts[1]) != 64 {
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" {
 		return false
 	}
-	for _, character := range parts[1] {
+	return sha256Hex(parts[1])
+}
+
+func sha256Hex(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, character := range value {
 		if !(character >= '0' && character <= '9') && !(character >= 'a' && character <= 'f') {
 			return false
 		}

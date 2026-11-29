@@ -404,6 +404,28 @@ func TestConfigRejectsUnpinnedImage(t *testing.T) {
 	}
 }
 
+// A Weaver built from source has no registry digest; its local image id pins
+// it the same way. A short id, a tag, or an id with a name is still refused.
+func TestConfigAcceptsLocalImageID(t *testing.T) {
+	id := "sha256:" + strings.Repeat("ab", 32)
+	for image, want := range map[string]bool{
+		id:                                   true,
+		"example.test/w@" + id:               true,
+		"sha256:" + "abc":                    false,
+		"weaver-source:abc":                  false,
+		"sha256:" + strings.Repeat("AB", 32): false,
+	} {
+		if got := digestPinnedImage(image); got != want {
+			t.Fatalf("digestPinnedImage(%q) = %v, want %v", image, got, want)
+		}
+	}
+	cfg := testConfig(t, benchmark.Weaver, benchmark.Plaintext, benchmark.TLSNotApplicable)
+	cfg.Image = id
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("local image id refused: %v", err)
+	}
+}
+
 func TestParseTelemetryCounters(t *testing.T) {
 	value, err := parseCgroupV2CPU("usage_usec 123\nuser_usec 80\nsystem_usec 43\n")
 	if err != nil || value != 123 {

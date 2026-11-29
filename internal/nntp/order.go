@@ -154,10 +154,11 @@ func withholdArticles(document NZBDocument, plan postingPlan, faults []fixture.C
 			if segments[segment].Number != part {
 				continue
 			}
-			if strings.Contains(segments[segment].MessageID, "-missing") {
+			missing := withheldArticleMessageID(runID, fixtureID, index+1, part)
+			if segments[segment].MessageID == missing {
 				return NZBDocument{}, 0, fmt.Errorf("article %d of %s is withheld twice", part, fault.Path)
 			}
-			segments[segment].MessageID = withheldArticleMessageID(runID, fixtureID, index+1, part)
+			segments[segment].MessageID = missing
 			found = true
 			break
 		}

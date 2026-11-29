@@ -51,6 +51,7 @@ var behaviourSettings = map[benchmark.Client][]string{
 		"misc.direct_unpack",
 		"misc.pre_check",
 		"misc.pause_on_post_processing",
+		"misc.pause_on_pwrar",
 		// Without the conversion stamp SABnzbd treats the rendered server as
 		// legacy and fetches one article per round trip.
 		"misc.config_conversion_version",

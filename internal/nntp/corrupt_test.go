@@ -207,3 +207,35 @@ func TestCorruptArticlesOnServerRefusesAMismatchedArticleSize(t *testing.T) {
 		t.Fatalf("a fault chosen for another article size was posted: %v", err)
 	}
 }
+
+// A fixture named for its damage, such as "...-par2-corrupt-articles-...",
+// carries "-corrupt" in every posted identifier; that is not an earlier fault.
+func TestCorruptArticlesOnServerAcceptsAFixtureNamedForItsDamage(t *testing.T) {
+	dir, _, server := corruptTestSeed(t)
+	const fixtureID = "repair-par2-corrupt-articles-light-missing"
+	document := postedDocument()
+	for file := range document.Files {
+		for segment := range document.Files[file].Segments {
+			document.Files[file].Segments[segment].MessageID = "bench-run1-" + fixtureID + "-" + document.Files[file].Segments[segment].MessageID
+		}
+	}
+	posted := document.Files[0].Segments[1].MessageID
+	server.headers[posted], server.bodies[posted] = server.headers["a2"], server.bodies["a2"]
+	got, corrupted, err := corruptArticlesOnServer(server, document, postedOnlyPlan(t), []fixture.CorruptionDetail{corruptArticle("archive/fixture.part03.rar", 1)}, dir, "run1", fixtureID, corruptTestArticleBytes)
+	if err != nil || corrupted != 1 {
+		t.Fatalf("corrupted %d: %v", corrupted, err)
+	}
+	if want := corruptArticleMessageID("run1", fixtureID, 1, 2); got.Files[0].Segments[1].MessageID != want {
+		t.Fatalf("the faulted segment names %s, want %s", got.Files[0].Segments[1].MessageID, want)
+	}
+}
+
+func TestCorruptArticlesOnServerRefusesAnArticleAlreadyWithheld(t *testing.T) {
+	dir, _, server := corruptTestSeed(t)
+	document := postedDocument()
+	document.Files[0].Segments[1].MessageID = withheldArticleMessageID("run1", "fixture1", 1, 2)
+	_, _, err := corruptArticlesOnServer(server, document, postedOnlyPlan(t), []fixture.CorruptionDetail{corruptArticle("archive/fixture.part03.rar", 1)}, dir, "run1", "fixture1", corruptTestArticleBytes)
+	if err == nil || !strings.Contains(err.Error(), "faulted twice") || len(server.posted) != 0 {
+		t.Fatalf("a withheld article was corrupted as well: %v", err)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 
 	"github.com/scryer-media/usenet-bench/internal/nativeadapter"
 )
@@ -14,6 +15,12 @@ import (
 func main() {
 	cfg, err := nativeadapter.LoadConfigFromEnvironment()
 	if err == nil {
+		if cfg.HoldPath != "" {
+			// A held client is stopped by its caller closing standard input;
+			// an interrupt meant for the caller must not kill the adapter
+			// and leave the client running.
+			signal.Ignore(os.Interrupt)
+		}
 		err = nativeadapter.Run(context.Background(), cfg)
 	}
 	if err != nil {
