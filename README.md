@@ -14,6 +14,11 @@ output verified independently by BLAKE3 before it is deleted. What comes out is
 a per-fixture, per-target result record and a paired statistical summary, not a
 single number.
 
+Two lanes use a real Usenet provider instead and are reported apart: the
+[real provider lane](#real-provider-lane) times a known post, and the
+[download-off](#download-off) runs a corpus of real NZBs through Weaver and
+SABnzbd and compares what each delivered.
+
 Everything needed to reproduce a published run is in git: the fixture matrix,
 the source-locked toolchains, the NZB creation command, the rendered client
 configuration and the result schema. Generated archives, posted articles,
@@ -36,6 +41,7 @@ list` for the executable catalog. Generated archives stay outside Git.
   - [Checksum sidecars](#checksum-sidecars)
   - [The Blu-ray disc topology](#the-blu-ray-disc-topology)
   - [Repair profiles](#repair-profiles)
+  - [Real recovery shapes](#real-recovery-shapes)
   - [Posting order](#posting-order)
   - [Article size](#article-size)
   - [The uuencoded lane](#the-uuencoded-lane)
@@ -58,13 +64,15 @@ list` for the executable catalog. Generated archives stay outside Git.
 - [Storage profiles (local vs throttled NFS)](#storage-profiles-local-vs-throttled-nfs)
 - [What is measured](#what-is-measured)
 - [TLS policy](#tls-policy)
+- [Real provider lane](#real-provider-lane)
+- [Download-off](#download-off)
 - [What this does not claim](#what-this-does-not-claim)
 
 ## Requirements
 
 | Requirement | Why |
 | --- | --- |
-| Go 1.26+ | every tool here is `go run ./cmd/…`; the module has one dependency (`zeebo/blake3`) |
+| Go 1.26+ | every tool here is `go run ./cmd/…`; the module depends on `zeebo/blake3` and `klauspost/compress` |
 | Docker with Compose v2 | the RARLAB, PAR2, Nyuu, NNTP-server and shaper images, and the Docker client lane. Fixtures and the seeded corpus are always made on a Docker host; measuring on macOS or Windows does not need one (see [Raw stack](#raw-stack-the-server-side-without-docker)) |
 | `linux/amd64` emulation on arm64 hosts | the RARLAB and Nyuu images are `linux/amd64` on purpose (see below); Docker Desktop provides it, on plain Linux run `docker run --privileged --rm tonistiigi/binfmt --install amd64` |
 | ~25 GiB free disk | a full corpus with the `bluray-disc` fixture; smoke runs need far less |
@@ -122,7 +130,7 @@ lists every subcommand; `-h` on any of them prints its options.
 | Path | What it is |
 | --- | --- |
 | `cmd/fixturegen` | Generates the RAR / 7z / PAR2 / recovery-volume fixtures on the pinned toolchain images |
-| `cmd/nntpbench` | The controller: `image build`, `seed`, `seed-image`, `server-env`, `storage-env`, `plan`, `sequential`, `queue-transition`, `run`, `summarize`, `preflight`, `verify-output`, `delete-output` |
+| `cmd/nntpbench` | The controller: `list`, `size-pilot`, `image build`, `seed`, `seed-image`, `attest`, `import-nzb`, `server-env`, `storage-env`, `plan`, `pin`, `preflight`, `run`, `sequential`, `queue`, `queue-transition`, `chain`, `summarize`, `report`, `verify-output`, `delete-output`, `downloadoff`, `downloadoff-report` |
 | `cmd/clientadapter` | Docker lane: starts one fresh, digest-pinned client container per run and drives its public API |
 | `cmd/nativeadapter` | macOS / Windows lane: launches one fresh native client process per run |
 | `cmd/nntpshaper` | Transparent TCP proxy that meters the server's egress under an exclusive run lease |
@@ -131,7 +139,7 @@ lists every subcommand; `-h` on any of them prints its options.
 | `configs/server/compose-shaper.example.yml` | The server + shaper topology |
 | `configs/server/compose-nfs.example.yml` | The throttled NFS export used by the `nfs-*` storage profiles |
 | `configs/server/compose-seeded.example.yml` | Overlay that starts the NNTP server from a pre-seeded corpus image |
-| `configs/chains/*.example.json` | Whole-session descriptions: `latency-series` on the Docker stack, `raw-native` on the raw one; `breadth` and `breadth-native` hold the on-request `B3-breadth-rtt10` phase for each stack |
+| `configs/chains/*.example.json` | Whole-session descriptions: `latency-series` on the Docker stack, `raw-native` on the raw one; `breadth` and `breadth-native` hold the on-request `B3-breadth-rtt10` phase for each stack; `real-usenet` is the [real provider lane](#real-provider-lane) |
 | `docker/` | Dockerfiles for the pinned RARLAB writers, the official 7-Zip build, the GNU / Info-ZIP distribution writers, the UUDeview encoder and decoder, `par2cmdline-turbo`, the pinned rarpar release that writes PAR3, the official PAR3 reference `par3cmdline` for the embedded lane, Nyuu, the shaper and the throttled NFS server |
 | `fixtures/matrix.json`, `fixtures/corpus.json` | The declared fixture matrix and corpus description |
 | `internal/` | The Go packages behind the commands |
@@ -727,9 +735,9 @@ round trip:
 | `750k` (default) | 768000 | 50 of the 476 |
 | `384k` | 393216 | what a poster configured for 3000 yEnc lines emits; no post in the census is at it, so it stands for old backfill only and no shipped series uses it |
 
-The shipped series measures at `700k` and runs the one PAR2 shape that was
-posted at `750k` at `750k`; no shipped phase measures at `625k`. Sizes are named rather
-than free-form: an arbitrary byte count would multiply the strata without
+The shipped series measures at `700k`. The PAR2 shape that was posted at `750k`
+and the two PAR3 phases run at `750k`; no shipped phase measures at `625k`. Sizes
+are named rather than free-form: an arbitrary byte count would multiply the strata without
 adding a shape any real post has, and each one needs its own seeded corpus.
 `750k` stays the default only because every plan written before article size
 was recorded was seeded at it.
@@ -1641,7 +1649,7 @@ nntpbench list --matrix fixtures/matrix.json
 ```
 
 For example, `B3-rtt10` is displayed as “Mixed archive downloads · TLS ·
-matched throughput settings · 1 Gbit/s · 10ms round-trip latency · 750 KiB
+matched throughput settings · 1 Gbit/s · 10ms round-trip latency · 700 KiB
 articles.” `display_name` supplies the experiment description; measured axes
 are appended from the configuration. IDs remain valid for `--only`, scripts
 and artifact paths. Saved phase results and fixture comparisons include names.
@@ -1660,7 +1668,7 @@ nntpbench chain --config runs/latency-series.json --dry-run
 
 # Run it. Re-run one phase by name after fixing whatever broke.
 nntpbench chain --config runs/latency-series.json
-nntpbench chain --config runs/latency-series.json --only C3-rtt100
+nntpbench chain --config runs/latency-series.json --only C3-eqt-rtt10
 ```
 
 `configs/chains/latency-series.example.json` is a complete session. Every
@@ -2133,6 +2141,9 @@ Notes for the native catalogs:
   Windows lane has to be launched from an interactive session (the console, or
   `PsExec -i <session>` from ssh), not from the ssh shell itself. NZBGet and
   Weaver do not care.
+- SABnzbd by default pauses a job whose RAR it judges encrypted and waits for a
+  person. Both lanes set `pause_on_pwrar = 2`, which aborts the job with
+  SABnzbd's own reason, so it ends as a failure and not at the timeout.
 - NZBGet pauses every activity when it rejects a single line of its
   configuration -- a setting a newer release renamed is enough -- and then goes
   on starting, serving its API and accepting NZBs. Readiness therefore asserts
@@ -2649,6 +2660,114 @@ nothing attests them. The plan's randomized, blocked order spreads that drift
 across clients rather than removing it; treat a ratio from this lane as a
 measurement of that session, repeat it at different times before relying on a
 difference, and never compare its absolute times with a shaped lane's.
+
+## Download-off
+
+`nntpbench downloadoff` runs a corpus of real NZBs through Weaver and SABnzbd
+on a real provider and compares what each client delivered. It reports
+completion and speed, and its results are never pooled with a
+shaped lane's or with the real provider lane's. No corpus is shipped: you
+supply the NZBs.
+
+### The corpus
+
+A corpus directory holds `manifest.jsonl`, one JSON object per line, and the
+zstd-compressed NZBs it names:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | 16 lower-case hex characters, unique in the manifest |
+| `file` | The NZB's path inside the corpus, ending in `.nzb.zst` |
+| `nzb_sha256` | SHA-256 of the decompressed NZB, checked before it is used |
+| `size_bytes` | The release's size, which sizes its job timeout |
+
+Other fields, such as `title`, `category` and `strata`, are descriptive and are
+carried into the results.
+
+### Run the corpus
+
+The provider file is the one described under
+[Provider settings](#provider-settings), and the adapter catalog is the one the
+other lanes use. On `docker-linux`, `CLIENT_NETWORK` must name a Docker network
+that can reach the provider.
+
+```bash
+go build -o bin/nntpbench ./cmd/nntpbench
+bin/nntpbench downloadoff --corpus /scratch/corpus --out /scratch/runs/downloadoff \
+  --adapters /scratch/runs/adapters.json --provider-env runs/.env
+bin/nntpbench downloadoff-report --out /scratch/runs/downloadoff
+```
+
+The entries are shuffled by a recorded seed and split into two halves. Each
+client takes a half as one full queue, in four phases, so each client goes
+first on one half:
+
+| Phase | Client | Half |
+| --- | --- | --- |
+| 1 | first of `--clients` | A |
+| 2 | second | A |
+| 3 | second | B |
+| 4 | first | B |
+
+A finished job's output is hashed with SHA-256 and then deleted. Each job's
+timeout is `--job-timeout` (30 minutes) plus the release's size at `--min-rate`
+(2 MB/s), and a run stops cleanly when the work volume falls below
+`--disk-floor` (25 GiB).
+
+Run the same command again to resume. The first interrupt ends the running
+phase, keeping its finished jobs; a second one cancels what is in flight. The
+work directory (`--work`, default `work` under `--out`) is emptied at start, so
+never point it at a directory holding anything else.
+
+| Option | Use |
+| --- | --- |
+| `--limit`, `--only` | Run part of the shuffled order |
+| `--clients weaver` or `--clients sabnzbd` | Run one client alone, half A then half B; `--one-queue` gives it the whole order as one queue |
+| `--baseline` | Compare a single-client run with a stored run of the other client, which is only read |
+| `--only-missing-from` | Single client: plan only the entries a stored run has no row for |
+| `--rerun`, `--rerun-ids` | Run chosen entries again for one client, recorded apart from the phases |
+| `--exclude`, `--exclude-reason` | Never submit an entry, with the reason recorded |
+| `--redo-harness-errors` | Run the entries whose result is a harness error again |
+| `--connections` | Override the provider file's connection count for both clients |
+| `--weaver-source` | Run Weaver built from a checkout in place of the published image, on a Linux x86_64 host with `docker-linux` only |
+
+`bin/nntpbench downloadoff -h` lists every option.
+
+### How entries are classed
+
+Files are matched by size and SHA-256 and never by name, because the clients
+rename obfuscated files differently. Only usable files count: archive volumes,
+split parts and recovery files are intermediates, and release notes and
+checksum files are sidecars.
+
+| Class | Meaning |
+| --- | --- |
+| `both-complete-match` | Both clients completed with the same usable files |
+| `both-complete-differ` | Both completed, and their usable files differ |
+| `weaver-only`, `sab-only` | One client completed and the other did not |
+| `both-failed` | Neither completed |
+| `harness-error` | A client never reached an outcome; kept out of the matrix |
+| `single-client` | One client ran; the report compares it with `--baseline` |
+
+A job Weaver ends as a partial delivery does not count as completed and is
+flagged `weaver-partial`.
+
+### What a run keeps
+
+| Path under `--out` | Contents |
+| --- | --- |
+| `run.json` | Seed, settings and their changes, exclusions and any source build |
+| `outcomes.jsonl`, `results.jsonl` | One row per client and entry, and one comparison per entry |
+| `rerun-outcomes.jsonl`, `rerun-phases.jsonl` | Reruns |
+| `nzb-facts/` | What each NZB says about its own post |
+| `profiles/` | Compressed logs and evidence for each phase, entry and rerun |
+| `report.json` | What `downloadoff-report` printed |
+
+The provider's password, host and account name are removed from the saved logs
+and evidence. The results still name the corpus's releases.
+
+The provider's load, the path and article availability change between phases,
+as [What it cannot control](#what-it-cannot-control) describes.
 
 ## What this does not claim
 
