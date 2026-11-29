@@ -7,3 +7,7 @@
 .env
 *.env
 !.env.example
+# Real NZBs are never committed. Tests build small synthetic NZBs in code.
+*.nzb.zst
+/real-nzbs/
+/downloadoff/
