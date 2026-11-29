@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -173,6 +174,12 @@ func runSingle(ctx context.Context, cfg Config) (nativeRun, error) {
 			terminalStatus, terminalError, err = "timed_out", fmt.Sprintf("client job %s did not reach a terminal state within %s of acceptance", queueTiming.JobID, cfg.JobTimeout), nil
 		}
 		cancelWait()
+		if err == nil && cfg.CaptureJobDetail {
+			// Read once the job is terminal and before the client stops;
+			// the timing above is already fixed.
+			detail := api.JobDetail(ctx, string(cfg.Client), queueTiming.JobID)
+			err = clientadapter.WriteJobDetail(filepath.Join(cfg.ConfigDir, clientadapter.JobDetailFileName), detail)
+		}
 	}
 	stopErr := session.stop()
 	if err == nil && stopErr != nil {
@@ -335,6 +342,9 @@ func runQueueDrain(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer session.close()
+	if cfg.HoldPath != "" {
+		return holdSession(ctx, cfg, session, os.Stdin)
+	}
 	jobs, err := session.api.SubmitAndDrain(ctx, cfg.PollInterval, cfg.JobTimeout, input.Jobs)
 	stopErr := session.stop()
 	if err == nil && stopErr != nil {
@@ -784,4 +794,37 @@ func commandIdentity(command string) (string, error) {
 	}
 	digest := sha256.Sum256(contents)
 	return "sha256:" + hex.EncodeToString(digest[:]), nil
+}
+
+// holdSession hands the ready native client to the caller (see
+// benchmark.HoldPathEnv), waits until release closes, then stops the client
+// and records its resources over its whole process lifetime. A native client
+// reports host paths, so there is no path map.
+func holdSession(ctx context.Context, cfg Config, session *nativeSession, release io.Reader) error {
+	heldFrom := time.Now().UTC()
+	info := benchmark.HoldInfo{
+		SchemaVersion:  1,
+		Client:         cfg.Client,
+		Endpoint:       cfg.APIEndpoint,
+		ClientVersion:  session.clientVersion,
+		ClientIdentity: session.identity,
+	}
+	if err := benchmark.WriteHoldFile(cfg.HoldPath, info); err != nil {
+		return fmt.Errorf("write hold info: %w", err)
+	}
+	benchmark.WaitForRelease(ctx, release)
+	if err := session.stop(); err != nil {
+		return fmt.Errorf("stop held native %s: %w", cfg.Client, err)
+	}
+	return benchmark.WriteHoldFile(cfg.ResultPath, benchmark.HoldResult{
+		SchemaVersion:        1,
+		Client:               cfg.Client,
+		ClientVersion:        session.clientVersion,
+		ClientIdentity:       session.identity,
+		RenderedConfigSHA256: session.spec.ConfigSHA256,
+		Connections:          cfg.Connections,
+		HeldFrom:             heldFrom,
+		HeldUntil:            time.Now().UTC(),
+		ResourceMetrics:      session.resourceMetrics(),
+	})
 }

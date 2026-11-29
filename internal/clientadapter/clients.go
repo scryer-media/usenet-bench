@@ -13,8 +13,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/scryer-media/usenet-bench/internal/benchmark"
@@ -60,6 +62,16 @@ type jobObservation struct {
 	// terminal observation it is the start of the request, within the same
 	// observation, that still showed the job pending.
 	pendingAt time.Time
+	// working is set when the client puts the job in a state only the job
+	// being worked on can be in: past its download (verifying, repairing,
+	// unpacking, moving), or in SABnzbd's history without a verdict. A
+	// queued job behind it never is, whatever status word the client gives.
+	working bool
+	// partial is set on a failed observation the client itself calls a
+	// partial delivery: Weaver 0.17+ shows such a job as FAILED in its status
+	// and as PARTIAL in its outcome. Callers that do not model a partial
+	// delivery keep seeing a failure.
+	partial bool
 }
 
 // pendingSince returns the lower bound a non-terminal observation supports.
@@ -87,8 +99,24 @@ func classifyLiveStatus(status string) jobObservation {
 	case "QUEUED", "PAUSED":
 		return jobObservation{state: jobQueued, status: status}
 	default:
-		return jobObservation{state: jobActive, status: status}
+		return jobObservation{state: jobActive, status: status, working: workingStatus(status)}
 	}
+}
+
+// workingStatus reports a status word that names a stage after a job's
+// download: SABnzbd's QuickCheck, Verifying, Repairing, Extracting, Moving and
+// Running, and Weaver's verify, repair, extract, move and post-processing
+// states, queued or running. Only a job whose own download has ended is in
+// one. A word that could also describe a job waiting its turn (SABnzbd's
+// Downloading, which it gives every job in its queue) is not on the list.
+func workingStatus(status string) bool {
+	normalized := strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToUpper(strings.TrimSpace(status)))
+	switch normalized {
+	case "QUICKCHECK", "VERIFYING", "REPAIRING", "QUEUEDREPAIR", "EXTRACTING", "QUEUEDEXTRACT",
+		"MOVING", "RUNNING", "QUEUEDPOSTPROCESSING", "POSTPROCESSING":
+		return true
+	}
+	return false
 }
 
 func stringSet(values []string) map[string]bool {
@@ -488,7 +516,10 @@ func (api *sabAPI) observeHistory(ctx context.Context, jobIDs []string, wanted m
 		case strings.Contains(normalized, "fail"), strings.Contains(normalized, "delete"), strings.Contains(normalized, "abort"):
 			observations[id] = jobObservation{state: jobFailed, status: status}
 		default:
-			observations[id] = jobObservation{state: jobActive, status: status, pendingAt: historyRequestedAt}
+			// SABnzbd lists a job in its history only once its download has
+			// ended, so a row there without a verdict is this job being
+			// post-processed, or waiting for it.
+			observations[id] = jobObservation{state: jobActive, status: status, pendingAt: historyRequestedAt, working: true}
 		}
 	}
 	return observations, nil
@@ -731,6 +762,9 @@ func nzbgetHistoryFailed(record map[string]any, status string) bool {
 type weaverAPI struct {
 	baseURL string
 	client  *http.Client
+	// noOutcome is set once Weaver answers that a job has no outcome field:
+	// a release before 0.17, which shows a partial delivery only as FAILED.
+	noOutcome atomic.Bool
 }
 
 func (api *weaverAPI) waitReady(ctx context.Context) (string, error) {
@@ -838,19 +872,27 @@ func (api *weaverAPI) waitComplete(ctx context.Context, jobID string, interval t
 }
 
 func (api *weaverAPI) observe(ctx context.Context, jobIDs []string) (map[string]jobObservation, error) {
-	var query strings.Builder
-	query.WriteString("query {")
-	for index, id := range jobIDs {
-		if _, err := strconv.ParseUint(id, 10, 64); err != nil {
-			return nil, fmt.Errorf("invalid Weaver job id %q", id)
-		}
-		fmt.Fprintf(&query, " j%d: job(id: %s) { status }", index, id)
-	}
-	query.WriteString(" }")
-	var data map[string]*struct {
+	data := map[string]*struct {
 		Status string `json:"status"`
-	}
-	if err := api.graphQL(ctx, query.String(), nil, &data); err != nil {
+	}{}
+	if err := weaverJobBatches(jobIDs, func(start int, batch []string) error {
+		var query strings.Builder
+		query.WriteString("query {")
+		for offset, id := range batch {
+			fmt.Fprintf(&query, " j%d: job(id: %s) { status }", start+offset, id)
+		}
+		query.WriteString(" }")
+		var part map[string]*struct {
+			Status string `json:"status"`
+		}
+		if err := api.graphQL(ctx, query.String(), nil, &part); err != nil {
+			return err
+		}
+		for key, value := range part {
+			data[key] = value
+		}
+		return nil
+	}); err != nil {
 		return nil, fmt.Errorf("observe Weaver queue: %w", err)
 	}
 	observations := make(map[string]jobObservation, len(jobIDs))
@@ -869,7 +911,58 @@ func (api *weaverAPI) observe(ctx context.Context, jobIDs []string) (map[string]
 			observations[id] = classifyLiveStatus(job.Status)
 		}
 	}
+	if err := api.markPartial(ctx, observations); err != nil {
+		return nil, err
+	}
 	return observations, nil
+}
+
+// markPartial asks Weaver for the outcome of each job it shows as failed, and
+// marks the ones it calls a partial delivery. Only failed jobs are asked, so
+// a poll that finds none costs nothing more. A Weaver without the outcome
+// field says so once and is not asked again; its failures stay failures.
+func (api *weaverAPI) markPartial(ctx context.Context, observations map[string]jobObservation) error {
+	if api.noOutcome.Load() {
+		return nil
+	}
+	var failed []string
+	for id, observation := range observations {
+		if observation.state == jobFailed {
+			failed = append(failed, id)
+		}
+	}
+	if len(failed) == 0 {
+		return nil
+	}
+	sort.Strings(failed)
+	return weaverJobBatches(failed, func(start int, batch []string) error {
+		var query strings.Builder
+		query.WriteString("query {")
+		for offset, id := range batch {
+			fmt.Fprintf(&query, " j%d: job(id: %s) { outcome }", start+offset, id)
+		}
+		query.WriteString(" }")
+		var part map[string]*struct {
+			Outcome *string `json:"outcome"`
+		}
+		if err := api.graphQL(ctx, query.String(), nil, &part); err != nil {
+			if strings.Contains(err.Error(), `Unknown field "outcome"`) {
+				api.noOutcome.Store(true)
+				return nil
+			}
+			return fmt.Errorf("read Weaver job outcomes: %w", err)
+		}
+		for offset, id := range batch {
+			job := part[fmt.Sprintf("j%d", start+offset)]
+			if job == nil || job.Outcome == nil || !strings.EqualFold(*job.Outcome, "PARTIAL") {
+				continue
+			}
+			observation := observations[id]
+			observation.partial = true
+			observations[id] = observation
+		}
+		return nil
+	})
 }
 
 func (api *weaverAPI) graphQL(ctx context.Context, query string, variables any, target any) error {
@@ -1007,4 +1100,26 @@ type SubmissionRefusedError struct {
 
 func (e *SubmissionRefusedError) Error() string {
 	return e.Reason
+}
+
+// weaverJobsPerQuery keeps an aliased per-job query under Weaver's GraphQL
+// complexity limit (512): each job field costs about three, so a whole queue of
+// hundreds of jobs is asked in batches.
+const weaverJobsPerQuery = 100
+
+// weaverJobBatches checks every id is a Weaver job id, then calls ask with each
+// batch and the index of its first id, so aliases stay unique across batches.
+func weaverJobBatches(jobIDs []string, ask func(start int, batch []string) error) error {
+	for _, id := range jobIDs {
+		if _, err := strconv.ParseUint(id, 10, 64); err != nil {
+			return fmt.Errorf("invalid Weaver job id %q", id)
+		}
+	}
+	for start := 0; start < len(jobIDs); start += weaverJobsPerQuery {
+		end := min(start+weaverJobsPerQuery, len(jobIDs))
+		if err := ask(start, jobIDs[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
 }

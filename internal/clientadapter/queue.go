@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -75,6 +76,11 @@ func runQueue(ctx context.Context, cfg Config) error {
 	}
 	if readyVersion != "" {
 		clientVersion = readyVersion
+	}
+	if cfg.HoldPath != "" {
+		// The deferred finish closes the instruction recorder; the memory
+		// sampler's finish is idempotent.
+		return holdClient(ctx, cfg, spec, container, clientVersion, cpu, memory, deviceWrites, os.Stdin)
 	}
 
 	var jobs []benchmark.QueueJobResult
@@ -354,6 +360,18 @@ func runSequentialSubmission(ctx context.Context, api productAPI, interval time.
 		}
 		job := monitored.jobs[0]
 		job.ResourceMetrics = &metrics
+		if cfg.CaptureJobDetail {
+			// Read after the terminal observation and every counter, so the
+			// extra requests stay outside the measured window.
+			detail := (&API{product: api}).JobDetail(ctx, string(cfg.Client), job.JobID)
+			name := JobDetailFileName
+			if len(inputJobs) > 1 {
+				name = fmt.Sprintf("client-job-detail-%03d.json", jobIndex+1)
+			}
+			if err := WriteJobDetail(filepath.Join(cfg.ConfigDir, name), detail); err != nil {
+				return nil, err
+			}
+		}
 		jobs = append(jobs, job)
 	}
 	return jobs, nil

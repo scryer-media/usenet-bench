@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/scryer-media/usenet-bench/internal/benchmark"
+	"github.com/scryer-media/usenet-bench/internal/clientadapter"
 )
 
 type productSpec struct {
@@ -211,7 +212,7 @@ func renderSABnzbd(cfg Config, directUnpack bool) productSpec {
 	if directUnpack {
 		direct = "1"
 	}
-	content := strings.Join([]string{
+	content := strings.Join(append([]string{
 		"[misc]",
 		"host = 127.0.0.1",
 		"port = " + strconv.Itoa(apiPort),
@@ -222,6 +223,10 @@ func renderSABnzbd(cfg Config, directUnpack bool) productSpec {
 		"direct_unpack = " + direct,
 		"pre_check = 0",
 		"pause_on_post_processing = 0",
+		// SABnzbd's default pauses a job whose RAR it judges encrypted and
+		// waits for a person. No one answers in a bench run, so the job would
+		// sit until the harness timeout. 2 aborts it with SABnzbd's own reason.
+		"pause_on_pwrar = 2",
 		// SABnzbd 5 pipelines two BODY requests per connection for a server
 		// added through its UI but downgrades every server it finds in an
 		// ini older than config conversion 5 to one request per connection.
@@ -245,7 +250,7 @@ func renderSABnzbd(cfg Config, directUnpack bool) productSpec {
 		// Docker: off against the lab CA, strict against a real provider.
 		"ssl_verify = " + sabnzbdSSLVerify(cfg.TLSValidation),
 		"",
-	}, "\n")
+	}, clientadapter.SABLoggingSection(os.Getenv)...), "\n")
 	return productSpec{
 		ConfigName: "sabnzbd.ini",
 		Content:    []byte(content),

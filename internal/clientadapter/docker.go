@@ -25,6 +25,71 @@ type runningContainer struct {
 	name      string
 	endpoint  string
 	configDir string
+	logs      *logFollower
+}
+
+// containerLogName is the client's stdout and stderr, beside its config
+// directory. The suite directory itself is never mounted, so it stays
+// writable by the benchmark controller even when a product entrypoint chowns
+// /config to its runtime UID.
+const containerLogName = "client-container.log"
+
+// logFollowerDrain bounds the wait for the follower to write the last lines
+// of a stopped container.
+const logFollowerDrain = 2 * time.Minute
+
+// logFollower copies a container's output into a file as the container
+// writes it. The log is then on disk for the whole run: a harness that is
+// killed, or a log too large to fetch at cleanup, loses nothing, and a job's
+// lines can be read as the job finishes.
+type logFollower struct {
+	command *exec.Cmd
+	file    *os.File
+	done    chan struct{}
+	err     error
+}
+
+// followLogs starts `docker logs --follow` into path. It returns nil when
+// the follower cannot start; cleanup then fetches the log whole.
+func (d dockerClient) followLogs(name, path string) *logFollower {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil
+	}
+	command := exec.Command(d.binary, "logs", "--follow", name)
+	command.Stdout = file
+	command.Stderr = file
+	if err := command.Start(); err != nil {
+		_ = file.Close()
+		return nil
+	}
+	follower := &logFollower{command: command, file: file, done: make(chan struct{})}
+	go func() {
+		follower.err = command.Wait()
+		close(follower.done)
+	}()
+	return follower
+}
+
+// finish waits for the follower to end, which it does once the container
+// has stopped and its last output is copied, and reports whether the file
+// holds the whole log.
+func (follower *logFollower) finish(wait time.Duration) bool {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	whole := true
+	select {
+	case <-follower.done:
+		whole = follower.err == nil
+	case <-timer.C:
+		_ = follower.command.Process.Kill()
+		<-follower.done
+		whole = false
+	}
+	if err := follower.file.Close(); err != nil {
+		whole = false
+	}
+	return whole
 }
 
 func startContainer(ctx context.Context, cfg Config, spec ProductSpec) (*runningContainer, error) {
@@ -79,7 +144,8 @@ func startContainer(ctx context.Context, cfg Config, spec ProductSpec) (*running
 	if _, err := docker.run(ctx, args...); err != nil {
 		return nil, fmt.Errorf("start %s container: %w", cfg.Client, err)
 	}
-	return &runningContainer{docker: docker, name: name, configDir: cfg.ConfigDir}, nil
+	logs := docker.followLogs(name, filepath.Join(filepath.Dir(cfg.ConfigDir), containerLogName))
+	return &runningContainer{docker: docker, name: name, configDir: cfg.ConfigDir, logs: logs}, nil
 }
 
 // resolveEndpoint is intentionally separate from startContainer. The runner
@@ -330,21 +396,49 @@ func (d dockerClient) imageVersion(ctx context.Context, image string) string {
 	return image
 }
 
+// cleanup stops the container, makes sure its whole log is on disk, and
+// removes it. The container is killed, not removed, first: its log outlives
+// the kill, so the follower copies the last lines before the removal takes
+// the log away.
 func (container *runningContainer) cleanup() {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if output, err := container.docker.run(ctx, "logs", container.name); err == nil {
-		// Product entrypoints may chown /config to their runtime UID. The suite
-		// directory itself is never mounted, so it remains writable by the
-		// benchmark controller even after a failed container startup.
-		path := filepath.Join(filepath.Dir(container.configDir), "client-container.log")
-		file, createErr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if createErr == nil {
-			_, _ = file.WriteString(output + "\n")
-			_ = file.Close()
-		}
+	path := filepath.Join(filepath.Dir(container.configDir), containerLogName)
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 15*time.Second)
+	_, _ = container.docker.run(stopCtx, "kill", container.name)
+	cancelStop()
+	whole := container.logs != nil && container.logs.finish(logFollowerDrain)
+	if !whole {
+		// The follower did not start or did not end cleanly: fetch the log
+		// whole, straight into the file, replacing the partial copy.
+		fetchCtx, cancelFetch := context.WithTimeout(context.Background(), logFollowerDrain)
+		_ = container.docker.logsToFile(fetchCtx, container.name, path)
+		cancelFetch()
 	}
-	_, _ = container.docker.run(ctx, "rm", "--force", container.name)
+	removeCtx, cancelRemove := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelRemove()
+	_, _ = container.docker.run(removeCtx, "rm", "--force", container.name)
+}
+
+// logsToFile writes a container's whole log to path through a temporary
+// file, so a failed fetch leaves any copy already there in place.
+func (d dockerClient) logsToFile(ctx context.Context, name, path string) error {
+	tmp := path + ".fetch"
+	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	command := exec.CommandContext(ctx, d.binary, "logs", name)
+	command.Stdout = file
+	command.Stderr = file
+	runErr := command.Run()
+	closeErr := file.Close()
+	if runErr != nil || closeErr != nil {
+		_ = os.Remove(tmp)
+		if runErr != nil {
+			return runErr
+		}
+		return closeErr
+	}
+	return os.Rename(tmp, path)
 }
 
 // dockerInspectRuntime is the shape `docker inspect` is asked for. Only the

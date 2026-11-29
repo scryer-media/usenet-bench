@@ -59,7 +59,13 @@ type Config struct {
 	WorkingDir       string
 	StartupTimeout   time.Duration
 	JobTimeout       time.Duration
+	// CaptureJobDetail saves the client's own report on the finished job
+	// (see clientadapter.CaptureJobDetailEnv).
+	CaptureJobDetail bool
 	PollInterval     time.Duration
+	// HoldPath, when set, holds the client for the caller instead of running
+	// the queue (see benchmark.HoldPathEnv).
+	HoldPath string
 }
 
 func LoadConfigFromEnvironment() (Config, error) {
@@ -166,6 +172,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		WorkingDir:       strings.TrimSpace(getenv("NATIVE_WORKING_DIR")),
 		StartupTimeout:   startupTimeout,
 		JobTimeout:       jobTimeout,
+		CaptureJobDetail: clientadapter.CaptureJobDetailRequested(getenv),
 		PollInterval:     pollInterval,
 	}
 	for field, value := range map[string]*string{
@@ -203,6 +210,16 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			input.Jobs[index].NZBPath = jobPath
 		}
 		cfg.QueueInput = &input
+	}
+	if holdPath := strings.TrimSpace(getenv(benchmark.HoldPathEnv)); holdPath != "" {
+		absolute, err := filepath.Abs(holdPath)
+		if err != nil {
+			return Config{}, fmt.Errorf("resolve %s: %w", benchmark.HoldPathEnv, err)
+		}
+		cfg.HoldPath = absolute
+		if cfg.QueueInput == nil || cfg.QueueInput.SubmissionMode != benchmark.SubmissionModeQueueDrain {
+			return Config{}, fmt.Errorf("%s needs a queue-drain BENCH_QUEUE_PATH", benchmark.HoldPathEnv)
+		}
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
